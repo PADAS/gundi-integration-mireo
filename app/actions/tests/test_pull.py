@@ -396,7 +396,7 @@ async def test_a_refused_key_ends_the_run_final_without_a_pause(api, state, sent
     api.fail("Vehicles/All", 401)
     with pytest.raises(IntegrationAuthError) as raised:
         await pull(integration)
-    assert raised.value.status_code == 400 and not is_retryable_failure(raised.value)
+    assert raised.value.status_code == 401 and not is_retryable_failure(raised.value)  # Mireo's status, still final
     assert "API token" in str(raised.value)
     assert state.get(integration, handlers.PAUSE_SOURCE_ID) is None
     assert len(api.requests) == 1
@@ -410,7 +410,7 @@ async def test_a_key_revoked_mid_run_stops_the_run_not_each_vehicle(api, state, 
     await read_up_to(state, integration, 101, 102, 103, 104, 105)
     with pytest.raises(IntegrationAuthError) as raised:
         await pull(integration)
-    assert raised.value.status_code == 400
+    assert raised.value.status_code == 401
     assert len(reads(api)) <= handlers.VEHICLE_CONCURRENCY  # no vehicle after the workers' first reads
     assert not any(state.vehicle(integration, v).get("failures") for v in (101, 102, 103, 104, 105))
 

@@ -34,7 +34,7 @@ from gundi_core.schemas.v2 import Integration
 
 from app import settings
 from app.services.action_scheduler import crontab_schedule
-from app.services.activity_logger import activity_logger, log_action_activity
+from app.services.activity_logger import activity_logger, ephemeral_run, log_action_activity
 from app.services.errors import (
     IntegrationAuthError,
     IntegrationBadResponseError,
@@ -46,6 +46,7 @@ from app.services.errors import (
 )
 from app.services.gundi import GUNDI_API_RETRY, send_observations_to_gundi
 from app.services.state import IntegrationStateManager
+from app.services.url_policy import validate_outbound_url
 from app.services.utils import find_config_for_action
 
 from . import client
@@ -316,7 +317,8 @@ def _as_integration_error(error: MireoError) -> IntegrationError:
     if isinstance(error, MireoRateLimited):
         return IntegrationRateLimitError(str(error), status_code=429)
     if isinstance(error, MireoAuthError):
-        return IntegrationAuthError(str(error), status_code=FINAL_STATUS)
+        # Mireo's own 401: an auth error is final whatever its status, so it needn't be given FINAL_STATUS.
+        return IntegrationAuthError(str(error), status_code=error.status_code)
     if _is_server_error(error):
         # A server error may pass, so its status is kept and Pub/Sub redelivers it.
         return IntegrationBadResponseError(str(error), status_code=error.status_code)
@@ -355,6 +357,19 @@ async def _with_retries(attempts: int, func, *args, **kwargs):
 
 # Authentication
 
+async def _check_draft_connection_url(base_url: str):
+    """Apply the runner's outbound URL policy for drafts to the Connection URL.
+
+    On a draft (ephemeral) run the runner checks only the draft's base_url, but Mireo uses the Connection URL in the
+    submitted Authentication settings, which is just as request-controlled, and sends the API key to it (in the query
+    string). Saved integrations are left alone, as the runner leaves their base_url. Raises ValueError, with text that
+    names only the host and resolved address, when refused.
+    """
+    if not (ephemeral_run.get() and settings.EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES):
+        return
+    await validate_outbound_url(base_url, allowlist=settings.EPHEMERAL_BASE_URL_ALLOWLIST, what="Connection URL")
+
+
 @action_title("Authentication")
 async def action_auth(integration: Integration, action_config: AuthenticateConfig):
     """Check the API token by listing the account's vehicles, for the connection test.
@@ -365,6 +380,10 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
         credentials = _get_credentials(integration, auth_config=action_config)
     except IntegrationConfigurationError as e:
         return {"valid_credentials": False, "error": e.message}
+    try:
+        await _check_draft_connection_url(credentials.base_url)
+    except ValueError as e:
+        return {"valid_credentials": False, "error": str(e)}
     try:
         vehicles = await client.list_vehicles(credentials.base_url, credentials.api_token.get_secret_value())
     except MireoAuthError as e:
