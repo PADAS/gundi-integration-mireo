@@ -569,6 +569,40 @@ async def test_vehicles_that_failed_are_reported_when_redis_cant_say_if_they_wer
 
 
 @pytest.mark.asyncio
+async def test_failed_vehicles_not_published_are_reported_next_run(api, state, sent, integration, warnings):
+    """Marked reported only once published: a warning that couldn't be published isn't held back for a day."""
+    api.add_vehicle(101)
+    api.add_vehicle(102)
+    api.fail(102, 503)
+    await read_up_to(state, integration, 101, 102)
+    warnings.side_effect = [RuntimeError("pubsub down")]
+    await pull(integration)
+    assert state.values.get((str(integration.id), "pull_observations", handlers.FAILED_THIS_RUN_REPORT_SOURCE_ID)) \
+        is None
+    warnings.side_effect = None
+    await pull(integration)
+    assert sum(title.startswith("Could not read 1 vehicle") for title in titles(warnings)) == 2  # tried, then sent
+
+
+@pytest.mark.asyncio
+async def test_failed_vehicles_are_reported_when_redis_cant_be_read(api, state, sent, integration, warnings,
+                                                                    mocker):
+    api.add_vehicle(101)
+    api.add_vehicle(102)
+    api.fail(102, 503)
+    await read_up_to(state, integration, 101, 102)
+    real = state.get_state
+
+    async def broken_for_reports(integration_id, action_id, source_id="no-source"):
+        if source_id == handlers.FAILED_THIS_RUN_REPORT_SOURCE_ID:
+            raise ConnectionError("redis down")
+        return await real(integration_id, action_id, source_id=source_id)
+    mocker.patch.object(state, "get_state", side_effect=broken_for_reports)
+    await pull(integration)
+    assert titles(warnings)[0].startswith("Could not read 1 vehicle")
+
+
+@pytest.mark.asyncio
 async def test_a_vehicle_failing_runs_in_a_row_is_reported_once_a_day(api, state, sent, integration, warnings):
     api.add_vehicle(101)
     api.add_vehicle(102)
@@ -842,3 +876,162 @@ async def test_a_lone_refused_position_with_nothing_else_sent_still_fails_the_ve
     assert [v for v, _, _ in reads(api)] == ["101", "102", "101"]
     assert result["vehicles_skipped"] == 1 and state.vehicle(integration, 101)["failures"] == 1
     assert state.vehicle(integration, 101)["read_to"] == NOW_S - 10 * MINUTE  # nothing skipped
+
+
+# Gundi refusing a lone position on weak evidence, and Gundi errors kept out of the Logs tab
+
+def accept_then_refuse(accepted_calls):
+    """A Gundi that accepts its first `accepted_calls` requests, then refuses every one (a mid-run fault)."""
+    calls = []
+
+    async def send(observations, integration_id):
+        calls.append(observations)
+        if len(calls) > accepted_calls:
+            raise gundi_error(400)
+        return {}
+    return send
+
+
+@pytest.mark.asyncio
+async def test_gundi_refusing_everything_mid_run_skips_no_lone_position(api, state, sent, integration):
+    """Gundi accepted an earlier vehicle, then refuses everything: the lone position is put back once, refused again
+    with nothing accepted in between, and kept for the next run rather than skipped."""
+    api.add_vehicle(101)
+    api.add_vehicle(102)
+    api.add_position(101, NOW_S - 6 * MINUTE)
+    api.add_position(102, NOW_S - 5 * MINUTE)
+    await read_up_to(state, integration, 101, 102)
+    sent.side_effect = accept_then_refuse(1)
+
+    result = await pull(integration)
+
+    assert [v for v, _, _ in reads(api)] == ["101", "102", "102"]
+    assert result["observations_rejected"] == 0 and result["vehicles_skipped"] == 1
+    assert state.vehicle(integration, 102)["read_to"] == NOW_S - 10 * MINUTE  # read again next run
+    sent.side_effect = None  # Gundi is back
+    api.clock += 10 * MINUTE
+    api.now += 10 * MINUTE
+    await pull(integration)
+    assert iso(NOW_S - 5 * MINUTE) in sent_times(sent, "102")
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_refused_position_is_warned_about_once_a_day(api, state, sent, integration, warnings):
+    api.add_vehicle(101)
+    api.add_vehicle(102)
+    api.add_position(101, NOW_S - 5 * MINUTE)
+    api.add_position(102, NOW_S - 4 * MINUTE)
+    await read_up_to(state, integration, 101, 102)
+    bad = iso(NOW_S - 5 * MINUTE)
+
+    async def refuse_the_bad_one(observations, integration_id):
+        if any(o["recorded_at"] == bad for o in observations):
+            raise gundi_error(422)
+        return {}
+    sent.side_effect = refuse_the_bad_one
+
+    result = await pull(integration)
+
+    assert result["observations_rejected"] == 1
+    assert titles(warnings) == [
+        "Gundi refused 1 position; they were skipped, and the rest of each vehicle's positions were sent"]
+    data = warnings.call_args.kwargs["data"]
+    assert data["refused_by_gundi"] == 1 and list(data["refused_by_vehicle"].values()) == [1]
+
+
+@pytest.mark.asyncio
+async def test_a_vehicle_gundi_refuses_is_reported_with_the_status_only(api, state, sent, integration, warnings):
+    """Gundi's answer may quote the observations (coordinates, fields): only its status reaches the Logs tab. The
+    vehicle's name is listed, as for any failed vehicle."""
+    api.add_vehicle(101, registration_number="ZG101", name="Patrol 9")
+    for minutes in (8, 6, 4):
+        api.add_position(101, NOW_S - minutes * MINUTE)
+    api.add_vehicle(102)
+    api.add_position(102, NOW_S - 3 * MINUTE)
+    await read_up_to(state, integration, 101, 102)
+
+    async def refuse_101(observations, integration_id):
+        if any(o["source"] == "101" for o in observations):
+            raise GundiAPIError(422, "bad observation QUOTED-DATA at 45.81, 15.98")
+        return {}
+    sent.side_effect = refuse_101
+
+    await pull(integration)
+
+    assert state.vehicle(integration, 101)["last_error"] == "Gundi refused the vehicle's positions (HTTP 422)"
+    assert "QUOTED-DATA" not in str(warnings.call_args_list) and "45.81" not in str(warnings.call_args_list)
+
+
+def gundi_failure_with_request(kind, secret):
+    """How gundi-client-v2 fails a send: a GundiAPIError chained from httpx's error, or a timeout, both holding the
+    request (the observations)."""
+    request = httpx.Request("POST", "https://gundi.example.test/v2/observations/",
+                            json=[{"source_name": secret, "location": {"lat": 45.81, "lon": 15.98}}])
+    if kind == "timeout":
+        return httpx.ReadTimeout("timed out", request=request)
+    response = httpx.Response(503, request=request, text=f'{{"detail": "unavailable for {secret}"}}')
+    try:
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as cause:
+            raise GundiAPIError(503, response.text) from cause
+    except GundiAPIError as error:
+        return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["status", "timeout"])
+async def test_a_failed_send_puts_no_observation_data_in_the_failure_event(api, state, sent, integration, mocker,
+                                                                         kind):
+    from app.services import action_runner
+    secret = "ZG-SECRET - Patrol 9"
+    api.add_vehicle(101, registration_number="ZG-SECRET", name="Patrol 9")
+    api.add_position(101, NOW_S - 5 * MINUTE)
+    await read_up_to(state, integration, 101)
+    sent.side_effect = gundi_failure_with_request(kind, secret)
+    publish = mocker.patch.object(action_runner, "publish_event", AsyncMock())
+    with pytest.raises(Exception) as raised:
+        await pull(integration)
+    error = raised.value
+    assert is_retryable_failure(error)  # a 503 or a timeout is still retried
+    try:
+        raise error
+    except Exception as e:
+        response = await action_runner._handle_error(e, str(integration.id), "pull_observations")
+    published = str([call.kwargs or call.args for call in publish.call_args_list])
+    for text in (response.body.decode(), published, str(error)):
+        assert "ZG-SECRET" not in text and "45.81" not in text
+
+
+
+@pytest.mark.asyncio
+async def test_an_error_while_splitting_a_refused_batch_doesnt_carry_gundis_refusal(api, state, sent, integration,
+                                                                                    mocker):
+    """From Python 3.12 asyncio.wait_for no longer runs the send in a task of its own; without one, an error in a half
+    would carry the refusal (whose text may quote the observations) as its context if the split ran in the except."""
+    async def await_directly(coroutine, timeout):
+        return await coroutine
+    mocker.patch.object(handlers.asyncio, "wait_for", await_directly)
+    api.add_vehicle(101)
+    for minutes in (8, 6, 4):
+        api.add_position(101, NOW_S - minutes * MINUTE)
+    await read_up_to(state, integration, 101)
+    sent.side_effect = [GundiAPIError(400, "bad observation QUOTED-DATA"),
+                        AuthenticationError("invalid_grant", status_code=400)]
+    with pytest.raises(AuthenticationError) as raised:
+        await pull(integration)
+    chain, error = [], raised.value
+    while error is not None:
+        chain.append(error)
+        error = error.__cause__ or error.__context__
+    assert not any("QUOTED-DATA" in str(link) for link in chain)
+
+
+def test_only_errors_that_can_hold_the_request_are_rebuilt():
+    unexpected = KeyError("bug")
+    assert handlers._without_observations(unexpected) is unexpected  # its traceback is kept
+    request = httpx.Request("POST", "https://gundi.example.test/v2/observations/", json=[{"x": "QUOTED-DATA"}])
+    timeout = handlers._without_observations(httpx.ReadTimeout("timed out", request=request))
+    assert type(timeout) is httpx.ReadTimeout and is_retryable_failure(timeout)
+    with pytest.raises(RuntimeError):
+        _ = timeout.request  # no request left for the runner to attach

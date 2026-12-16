@@ -28,7 +28,7 @@ from urllib.parse import urlparse, urlsplit, urlunsplit
 import httpx
 import pydantic
 import stamina
-from gundi_client_v2.errors import AuthenticationError
+from gundi_client_v2.errors import AuthenticationError, GundiAPIError
 from gundi_core.events import LogLevel
 from gundi_core.schemas.v2 import Integration
 
@@ -455,10 +455,11 @@ class _GundiRefused(Exception):
     def __init__(self, error: Exception, *, lone: bool = False):
         self.error = error
         self.status_code = source_status_code(error)
-        # A batch of one, refused before Gundi accepted anything this run: it can't yet be told from Gundi refusing
-        # everything, so the vehicle is tried again after the others (Run.run).
+        # A batch of one refused on its own: it can't yet be told from Gundi refusing everything, so the vehicle is
+        # tried again after the others (run).
         self.lone = lone
-        super().__init__(f"Gundi refused the vehicle's positions: {error}")
+        # The status only: Gundi's answer may quote the observations, and this text reaches the Logs tab.
+        super().__init__(f"Gundi refused the vehicle's positions (HTTP {self.status_code})")
 
 
 class _Api:
@@ -534,6 +535,20 @@ def _observation(vehicle: Vehicle, position: Position, subject_type: str) -> dic
     }
 
 
+def _without_observations(error: Exception) -> Exception:
+    """A failed send's error without the request. The template puts a failed request's body (the observations) and
+    the error text in the portal's Logs tab. Gundi's answer may quote the observations, so it is kept to its status; a
+    timeout or connection error keeps its type and message, which name no data. Either way the retry verdict is
+    unchanged. Any other error carries no request and is returned as is, traceback and all."""
+    if isinstance(error, GundiAPIError):
+        return GundiAPIError(status_code=error.status_code)
+    if isinstance(error, httpx.HTTPStatusError):
+        return GundiAPIError(status_code=error.response.status_code)
+    if isinstance(error, httpx.RequestError):
+        return type(error)(str(error))
+    return error
+
+
 def _vehicle_state_id(vehicle: Vehicle) -> str:
     return f"vehicle:{vehicle.id}"
 
@@ -562,6 +577,7 @@ class _ObservationsPuller:
         self.shared_names: set = set()
         self.sent = 0
         self.rejected = 0  # observations Gundi refused one by one, skipped as bad data
+        self.rejected_by_vehicle: Dict[str, int] = {}
         self.split_requests_left = GUNDI_SPLIT_REQUESTS_PER_RUN
         self.dropped = {reason: 0 for reason in (OUTSIDE_WINDOW, ZERO_POSITION, OUT_OF_RANGE, ALREADY_SENT,
                                                  DUPLICATE, IN_THE_FUTURE)}
@@ -573,6 +589,7 @@ class _ObservationsPuller:
         self.skipped: set = set()  # ids of vehicles that failed this run
         self.retry_after_others: set = set()  # ids of vehicles to pull again at the end of the queue
         self.retried: set = set()  # ids already put back once this run
+        self.sent_at_refusal: Dict[str, int] = {}  # id -> self.sent when its lone position was first refused
         self.causes: Dict[str, Tuple[str, Optional[int]]] = {}
         self.timed_out: set = set()  # cut off by the run's time, pulled first next run
 
@@ -630,8 +647,13 @@ class _ObservationsPuller:
             # Only Gundi refusing the request is about the data. Its login (Keycloak) answers 400 too, for a bad
             # client or grant: that ends the run. (A 400 from the portal's API key lookup can't be told apart by
             # type; it is handled as a refusal, and nothing is skipped when Gundi accepts nothing.)
-            if isinstance(e, AuthenticationError) or source_status_code(e) not in GUNDI_REJECTED_DATA_STATUSES:
+            if isinstance(e, AuthenticationError):
                 raise
+            if source_status_code(e) not in GUNDI_REJECTED_DATA_STATUSES:
+                stripped = _without_observations(e)
+                if stripped is e:
+                    raise
+                raise stripped from None
             if len(chunk) == 1:
                 refused.append((chunk[0][0], e))
                 return
@@ -639,13 +661,16 @@ class _ObservationsPuller:
                 # The refused positions can't be told from the good ones this run: the vehicle fails alone, and the
                 # batch (less what Gundi accepted) is sent again next run.
                 raise _GundiRefused(e) from None
-            self.split_requests_left -= 2
-            half = len(chunk) // 2
-            await self._post(chunk[:half], accepted, refused)
-            await self._post(chunk[half:], accepted, refused)
+        else:
+            self.sent += len(chunk)
+            accepted.extend(position for position, _ in chunk)
             return
-        self.sent += len(chunk)
-        accepted.extend(position for position, _ in chunk)
+        # Split outside the except block, so an error in a half never carries Gundi's refusal (and its text, which
+        # may quote the observations) as its context.
+        self.split_requests_left -= 2
+        half = len(chunk) // 2
+        await self._post(chunk[:half], accepted, refused)
+        await self._post(chunk[half:], accepted, refused)
 
     async def _send(self, vehicle: Vehicle, positions: List[Position], state: dict, sent: Set[int]) -> bool:
         """Send the positions oldest first in batches, saving the progress once Gundi has answered each batch; False
@@ -653,8 +678,9 @@ class _ObservationsPuller:
 
         After a batch, everything up to its newest position is handled, so read_to and last_position move there: a
         run cut short is read again from there. A position Gundi refuses on its own is skipped (marked sent) only
-        when Gundi accepted others: of the same batch, or, for a batch of one, anything else this run. When Gundi
-        refuses every position of a batch, nothing is skipped and nothing moves (_GundiRefused).
+        when Gundi accepted others of the same batch or, alone in its batch, when Gundi refuses it again after the
+        vehicle was put back and accepted other positions in between. When Gundi refuses every position of a batch,
+        nothing is skipped and nothing moves (_GundiRefused).
         """
         for start in range(0, len(positions), OBSERVATIONS_BATCH_SIZE):
             batch = [(position, _observation(vehicle, position, self.config.subject_type))
@@ -663,16 +689,18 @@ class _ObservationsPuller:
             refused: List[Tuple[Position, Exception]] = []
             try:
                 await self._post(batch, accepted, refused)
-                if refused and not self._refusal_is_the_datas(accepted, batch):
+                if refused and not self._refusal_is_the_datas(vehicle, accepted, batch):
                     raise _GundiRefused(refused[-1][1], lone=len(batch) == 1)
             except _SendTimeUp:
                 return False
             finally:
                 answered = list(accepted)
-                if refused and self._refusal_is_the_datas(accepted, batch):
+                if refused and self._refusal_is_the_datas(vehicle, accepted, batch):
                     self.rejected += len(refused)
-                    logger.warning("Gundi refused %s positions of vehicle %s; skipped (%s; integration %s)",
-                                   len(refused), self.label(vehicle), refused[-1][1], self.integration_id)
+                    label = self.label(vehicle)
+                    self.rejected_by_vehicle[label] = self.rejected_by_vehicle.get(label, 0) + len(refused)
+                    logger.warning("Gundi refused %s positions of vehicle %s; skipped (HTTP %s; integration %s)",
+                                   len(refused), label, source_status_code(refused[-1][1]), self.integration_id)
                     answered += [position for position, _ in refused]
                 if answered:
                     sent.update(position.utc for position in answered)
@@ -685,10 +713,15 @@ class _ObservationsPuller:
                     await self._save_state(vehicle, state)
         return True
 
-    def _refusal_is_the_datas(self, accepted: List[Position], batch: list) -> bool:
-        """Whether Gundi's refusal of a batch's positions is about their data: it accepted others of the batch, or,
-        for a batch of one, others this run (counted in self.sent)."""
-        return bool(accepted) or (len(batch) == 1 and self.sent > 0)
+    def _refusal_is_the_datas(self, vehicle: Vehicle, accepted: List[Position], batch: list) -> bool:
+        """Whether Gundi's refusal of a batch's positions is about their data, so they are skipped: it accepted others
+        of the same batch, or, for a batch of one, it refused the position again after the vehicle was put back, and
+        accepted other positions in between. Positions it accepted earlier in the run aren't enough: Gundi may have
+        started refusing everything since."""
+        if accepted:
+            return True
+        return (len(batch) == 1 and vehicle.id in self.retried
+                and self.sent > self.sent_at_refusal.get(vehicle.id, self.sent))
 
     # Reading
 
@@ -748,8 +781,9 @@ class _ObservationsPuller:
                 return
         except _GundiRefused as e:
             if e.lone and vehicle.id not in self.retried:
-                # Tried again once the others are sent: should Gundi accept theirs, this refusal is about the
-                # position's data and it's skipped, rather than holding the vehicle back run after run.
+                # Tried again once the others are sent: should Gundi accept theirs in between, this refusal is about
+                # the position's data and it's skipped, rather than holding the vehicle back run after run.
+                self.sent_at_refusal[vehicle.id] = self.sent
                 self.retry_after_others.add(vehicle.id)
                 return
             await self._failed(vehicle, state, str(e), e.status_code, REJECTED_BY_GUNDI)
@@ -812,7 +846,7 @@ class _ObservationsPuller:
             await self._report_failed_this_run()
         if self.problems:
             await self._report_problems()
-        if self.unreadable:
+        if self.unreadable or self.rejected:
             await self._report_unreadable()
 
     async def _report_failed_this_run(self):
@@ -821,12 +855,13 @@ class _ObservationsPuller:
         title = f"Could not read {_plural(vehicles, 'vehicle')} this run; they are read again next run"
         if len(groups) == 1:
             title += f": {groups[0][0][0]}"
-        # Once a day per connection (plan.md section 0, logging budget); a vehicle failing run after run is reported
-        # on its own as one that can't be pulled. Should Redis fail or be slow, it's reported.
+        # Once a day per connection; a vehicle failing run after run is reported on its own as one that can't be
+        # pulled. Marked reported only once published, so a warning that wasn't isn't held back for a day. Should
+        # Redis fail or be slow, it's reported.
         try:
-            due = await asyncio.wait_for(state_manager.set_if_absent(
-                self.integration_id, PULL_OBSERVATIONS_ACTION_ID, ttl_seconds=REPORT_EVERY_SECONDS,
-                source_id=FAILED_THIS_RUN_REPORT_SOURCE_ID), REPORT_STATE_TIMEOUT_SECONDS)
+            due = not await asyncio.wait_for(state_manager.get_state(
+                self.integration_id, PULL_OBSERVATIONS_ACTION_ID, source_id=FAILED_THIS_RUN_REPORT_SOURCE_ID),
+                REPORT_STATE_TIMEOUT_SECONDS)
         except Exception:
             logger.exception("Could not check when failed vehicles were last reported (integration %s); reporting "
                              "them.", self.integration_id)
@@ -834,9 +869,17 @@ class _ObservationsPuller:
         if not due:
             logger.warning("%s (integration %s; reported in the last day)", title, self.integration_id)
             return
-        await self._warn(title, vehicles=vehicles, errors=[
-            {"error": error, "status_code": status_code, "vehicles": sorted(map(self.label, group))}
-            for (error, status_code), group in groups])
+        if not await self._warn(title, vehicles=vehicles, errors=[
+                {"error": error, "status_code": status_code, "vehicles": sorted(map(self.label, group))}
+                for (error, status_code), group in groups]):
+            return
+        try:
+            await asyncio.wait_for(state_manager.set_if_absent(
+                self.integration_id, PULL_OBSERVATIONS_ACTION_ID, ttl_seconds=REPORT_EVERY_SECONDS,
+                source_id=FAILED_THIS_RUN_REPORT_SOURCE_ID), REPORT_STATE_TIMEOUT_SECONDS)
+        except Exception:
+            # At worst the warning is published once more next run.
+            logger.exception("Could not mark failed vehicles as reported (integration %s)", self.integration_id)
 
     async def _report_problems(self):
         due = await self._not_reported(self.problems)
@@ -915,19 +958,31 @@ class _ObservationsPuller:
             last = {}
         at, count = last.get("at"), last.get("count")
         recent = _is_time(at) and 0 <= _now() - at < REPORT_EVERY_SECONDS
-        jumped = isinstance(count, int) and self.unreadable >= UNREADABLE_REPORT_JUMP * max(count, 1)
+        skipped = self.unreadable + self.rejected
+        jumped = isinstance(count, int) and skipped >= UNREADABLE_REPORT_JUMP * max(count, 1)
         if recent and not jumped:
             return
-        title = (f"Mireo sent {_plural(self.unreadable, 'position')} v2 couldn't read; they were skipped, and the "
-                 "rest of each vehicle's positions were sent")
-        if await self._warn(title, positions=self.unreadable,
-                            by_vehicle=dict(sorted(self.unreadable_by_vehicle.items())),
-                            sample=self.unreadable_sample,
+        rest = "the rest of each vehicle's positions were sent"
+        if not self.rejected:
+            title = f"Mireo sent {_plural(self.unreadable, 'position')} v2 couldn't read; they were skipped, and {rest}"
+        elif not self.unreadable:
+            title = f"Gundi refused {_plural(self.rejected, 'position')}; they were skipped, and {rest}"
+        else:
+            title = (f"Skipped {_plural(skipped, 'position')}: {self.unreadable} Mireo sent that v2 couldn't read, "
+                     f"{self.rejected} Gundi refused; {rest}")
+        data = {}
+        if self.unreadable:
+            data.update(positions=self.unreadable, by_vehicle=dict(sorted(self.unreadable_by_vehicle.items())),
+                        sample=self.unreadable_sample)
+        if self.rejected:
+            data.update(refused_by_gundi=self.rejected,
+                        refused_by_vehicle=dict(sorted(self.rejected_by_vehicle.items())))
+        if await self._warn(title, **data,
                             reported=f"at most once every {REPORT_EVERY_SECONDS // 3600} h, sooner if the count "
                                      f"grows {UNREADABLE_REPORT_JUMP}-fold"):
             try:
                 await asyncio.wait_for(state_manager.set_state(
-                    self.integration_id, PULL_OBSERVATIONS_ACTION_ID, {"at": _now(), "count": self.unreadable},
+                    self.integration_id, PULL_OBSERVATIONS_ACTION_ID, {"at": _now(), "count": skipped},
                     source_id=UNREADABLE_REPORT_SOURCE_ID), REPORT_STATE_TIMEOUT_SECONDS)
             except Exception:
                 logger.exception("Could not record the unreadable-positions report (integration %s)",
