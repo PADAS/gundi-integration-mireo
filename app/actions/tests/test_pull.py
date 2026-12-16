@@ -12,7 +12,7 @@ from urllib.parse import quote, quote_plus
 import httpx
 import pytest
 import respx
-from gundi_client_v2.errors import GundiAPIError
+from gundi_client_v2.errors import AuthenticationError, GundiAPIError
 from pydantic import SecretStr
 
 from app.actions import handlers
@@ -784,3 +784,61 @@ async def test_a_second_rate_limit_on_another_vehicle_pauses_rather_than_waiting
     assert api.sleeps.count(handlers.RATE_LIMIT_WAIT_SECONDS) == 1
     assert sorted({o["source"] for o in observations(sent)}) == ["101", "102"]
     assert state.get(integration, handlers.PAUSE_SOURCE_ID) is not None
+
+
+# Final review (2026-12-16)
+
+@pytest.mark.asyncio
+async def test_a_gundi_login_failure_ends_the_run_and_isnt_taken_for_a_refusal(api, state, sent, integration):
+    api.add_vehicle(101)
+    for minutes in (8, 6, 4):
+        api.add_position(101, NOW_S - minutes * MINUTE)
+    await read_up_to(state, integration, 101)
+    before = state.vehicle(integration, 101)
+    sent.side_effect = AuthenticationError("invalid_grant", status_code=400)
+
+    with pytest.raises(AuthenticationError):
+        await pull(integration)
+
+    assert sent.call_count == 1  # not split as if Gundi refused the positions
+    assert state.vehicle(integration, 101) == before
+
+
+@pytest.mark.asyncio
+async def test_a_lone_position_gundi_refuses_first_in_the_run_is_retried_after_the_others_and_skipped(
+        api, state, sent, integration):
+    api.add_vehicle(101)  # first in the list: nothing is sent yet when its one new position is refused
+    api.add_vehicle(102)
+    api.add_position(101, NOW_S - 5 * MINUTE)
+    api.add_position(102, NOW_S - 4 * MINUTE)
+    await read_up_to(state, integration, 101, 102)
+    bad = iso(NOW_S - 5 * MINUTE)
+
+    async def refuse_the_bad_one(observations, integration_id):
+        if any(o["recorded_at"] == bad for o in observations):
+            raise gundi_error(422)
+        return {}
+    sent.side_effect = refuse_the_bad_one
+
+    result = await pull(integration)
+
+    assert [v for v, _, _ in reads(api)] == ["101", "102", "101"]
+    assert result["observations_rejected"] == 1 and result["vehicles_skipped"] == 0
+    assert state.vehicle(integration, 101)["last_position"] == NOW_S - 5 * MINUTE
+    assert "failures" not in state.vehicle(integration, 101)
+
+
+@pytest.mark.asyncio
+async def test_a_lone_refused_position_with_nothing_else_sent_still_fails_the_vehicle_after_one_retry(
+        api, state, sent, integration):
+    api.add_vehicle(101)
+    api.add_vehicle(102)  # parked: nothing to send
+    api.add_position(101, NOW_S - 5 * MINUTE)
+    await read_up_to(state, integration, 101, 102)
+    sent.side_effect = gundi_error(422)
+
+    result = await pull(integration)
+
+    assert [v for v, _, _ in reads(api)] == ["101", "102", "101"]
+    assert result["vehicles_skipped"] == 1 and state.vehicle(integration, 101)["failures"] == 1
+    assert state.vehicle(integration, 101)["read_to"] == NOW_S - 10 * MINUTE  # nothing skipped

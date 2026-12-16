@@ -28,6 +28,7 @@ from urllib.parse import urlparse, urlsplit, urlunsplit
 import httpx
 import pydantic
 import stamina
+from gundi_client_v2.errors import AuthenticationError
 from gundi_core.events import LogLevel
 from gundi_core.schemas.v2 import Integration
 
@@ -432,9 +433,12 @@ class _GundiRefused(Exception):
     """Gundi refused every position of a vehicle's batch: the vehicle fails for the run, and nothing of the batch is
     marked sent, so it is read and sent again next run."""
 
-    def __init__(self, error: Exception):
+    def __init__(self, error: Exception, *, lone: bool = False):
         self.error = error
         self.status_code = source_status_code(error)
+        # A batch of one, refused before Gundi accepted anything this run: it can't yet be told from Gundi refusing
+        # everything, so the vehicle is tried again after the others (Run.run).
+        self.lone = lone
         super().__init__(f"Gundi refused the vehicle's positions: {error}")
 
 
@@ -548,6 +552,8 @@ class _ObservationsPuller:
         self.failed_this_run: Dict[Tuple[str, Optional[int]], List[Vehicle]] = {}
         self.problems: List[_Problem] = []
         self.skipped: set = set()  # ids of vehicles that failed this run
+        self.retry_after_others: set = set()  # ids of vehicles to pull again at the end of the queue
+        self.retried: set = set()  # ids already put back once this run
         self.causes: Dict[str, Tuple[str, Optional[int]]] = {}
         self.timed_out: set = set()  # cut off by the run's time, pulled first next run
 
@@ -602,7 +608,10 @@ class _ObservationsPuller:
             # Cut off at the hard stop: not known to be accepted, so it is sent again next run.
             raise _SendTimeUp() from None
         except Exception as e:
-            if source_status_code(e) not in GUNDI_REJECTED_DATA_STATUSES:
+            # Only Gundi refusing the request is about the data. Its login (Keycloak) answers 400 too, for a bad
+            # client or grant: that ends the run. (A 400 from the portal's API key lookup can't be told apart by
+            # type; it is handled as a refusal, and nothing is skipped when Gundi accepts nothing.)
+            if isinstance(e, AuthenticationError) or source_status_code(e) not in GUNDI_REJECTED_DATA_STATUSES:
                 raise
             if len(chunk) == 1:
                 refused.append((chunk[0][0], e))
@@ -636,7 +645,7 @@ class _ObservationsPuller:
             try:
                 await self._post(batch, accepted, refused)
                 if refused and not self._refusal_is_the_datas(accepted, batch):
-                    raise _GundiRefused(refused[-1][1])
+                    raise _GundiRefused(refused[-1][1], lone=len(batch) == 1)
             except _SendTimeUp:
                 return False
             finally:
@@ -719,6 +728,11 @@ class _ObservationsPuller:
                 self.timed_out.add(vehicle.id)  # the next run carries on from the saved state
                 return
         except _GundiRefused as e:
+            if e.lone and vehicle.id not in self.retried:
+                # Tried again once the others are sent: should Gundi accept theirs, this refusal is about the
+                # position's data and it's skipped, rather than holding the vehicle back run after run.
+                self.retry_after_others.add(vehicle.id)
+                return
             await self._failed(vehicle, state, str(e), e.status_code, REJECTED_BY_GUNDI)
             return
         except MireoError as e:
@@ -922,6 +936,11 @@ class _ObservationsPuller:
                 vehicle = queue.popleft()
                 started.add(vehicle.id)
                 await self.pull_vehicle(vehicle)
+                if vehicle.id in self.retry_after_others:
+                    self.retry_after_others.discard(vehicle.id)
+                    self.retried.add(vehicle.id)
+                    queue.append(vehicle)
+                    continue
                 if vehicle.id not in self.timed_out:
                     finished.add(vehicle.id)
 
