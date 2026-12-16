@@ -1,7 +1,7 @@
 """Tests for the Pull Observations action.
 
-Scenarios follow cdip-integrations/mireo/mireo_v2_migration.feature; the fake Mireo API is in fake_mireo.py, and pads
-every window with the nearest position before and after it, as the live API does.
+The fake Mireo API is in fake_mireo.py, and pads every window with the nearest position before and after it, as the
+live API does.
 """
 import logging
 import uuid
@@ -389,7 +389,7 @@ async def test_bad_data_is_skipped_and_counted_and_the_rest_is_sent(api, state, 
     assert result["unreadable_positions"] == 2 and result["vehicle_entries_unreadable"] == 1
 
 
-# Errors (plan.md section 0, error table)
+# Errors
 
 @pytest.mark.asyncio
 async def test_a_refused_key_ends_the_run_final_without_a_pause(api, state, sent, integration):

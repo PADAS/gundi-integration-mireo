@@ -1,7 +1,7 @@
 """Client for the Mireo Fleet web API (`.../Fleet2009/webAPIServer/`).
 
-What the API does, from the Gundi v1 connector (cdip-integrations/mireo/mireo.py) and a read-only probe of the live
-API with a test key (cdip-integrations/mireo/plan.md, section 0, "Probe results"). Mireo publishes no API docs.
+What the API does, from the Gundi v1 connector and a read-only probe of the live API with a test key (2026-12-16).
+Mireo publishes no API docs.
 
 - Every request carries the API key as the query parameter `api_token`. Mireo accepts it nowhere else (an
   `Authorization` header or an `api_token` header is answered 401), so the key is in every request URL.
@@ -114,7 +114,7 @@ class Vehicle(NamedTuple):
     def display_name(self) -> str:
         """The subject name v1 sent, `registration_number - name`, from the parts that are filled in; else the id.
 
-        v1 joined them as they were and crashed when either was null (plan.md section 2).
+        v1 joined them as they were and crashed when either was null.
         """
         parts = [part for part in (self.registration_number, self.name) if part]
         return " - ".join(parts) or self.id
@@ -132,7 +132,7 @@ class Position(NamedTuple):
     utc: int  # Unix seconds, as Mireo sends it (whole: a fraction is truncated)
     latitude: float
     longitude: float
-    # The position record less `utc` and `pt`, as v1 sent it (plan.md section 0): course, speed, distance today.
+    # The position record less `utc` and `pt`, as v1 sent it: course, speed, distance today.
     additional: Dict[str, Any]
 
 

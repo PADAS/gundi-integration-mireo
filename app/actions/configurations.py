@@ -7,8 +7,8 @@ from .core import AuthActionConfiguration, ExecutableActionMixin, PullActionConf
 # How far back a vehicle's positions are read the first time it is seen, as Gundi v1's initial_data_window_days.
 DEFAULT_LOOKBACK_DAYS = 3
 
-# Mireo's Fleet web API (decided 2026-12-16, plan.md section 0). The portal shows no base URL for this type
-# (gundi-portal's TYPES_WITH_REQUIRED_BASE_URL), so the address is set here, with the key, as Wells Fargo does.
+# Mireo's Fleet web API. The portal shows no base URL for this type (gundi-portal's TYPES_WITH_REQUIRED_BASE_URL),
+# so the address is set here, with the key.
 DEFAULT_ENDPOINT = "https://fleet.mireo.hr/Fleet2009/webAPIServer/"
 
 

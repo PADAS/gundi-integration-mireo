@@ -1,9 +1,9 @@
 """A fake Mireo Fleet web API and an in-memory state store, shared by the action tests.
 
-The fake answers the way the live API did in the probe (cdip-integrations/mireo/plan.md section 0, "Probe
-results"): GETs with the key as the `api_token` query parameter (a header is refused), 401 for a missing or wrong key,
-string vehicle ids, positions oldest first with `utc` in Unix seconds, **the nearest position before and after the
-window added as padding**, and HTTP 500 "Invalid argument (Parameter '…')" for a vehicle_id it doesn't know.
+The fake answers the way the live API did in a read-only probe (2026-12-16): GETs with the key as the `api_token`
+query parameter (a header is refused), 401 for a missing or wrong key, string vehicle ids, positions oldest first
+with `utc` in Unix seconds, **the nearest position before and after the window added as padding**, and HTTP 500
+"Invalid argument (Parameter '…')" for a vehicle_id it doesn't know.
 """
 import json
 from datetime import datetime, timezone

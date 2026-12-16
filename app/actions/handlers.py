@@ -1,10 +1,6 @@
 """Mireo actions: check the API token, and pull every vehicle's positions into Gundi.
 
-Built to cdip-integrations/mireo/plan.md and mireo_v2_migration.feature. The run machinery (per-vehicle progress,
-bounded concurrency, the run lock and deadlines, the three-warning report, refused Gundi batches) follows the iTrack
-connector; the pause, the final status, future positions and the log filter follow Wells Fargo's.
-
-How a vehicle is read (plan.md section 0, "Per-vehicle cursor"):
+How a vehicle is read:
   - each vehicle keeps `read_to` (up to when it has been read and handled) and `last_position` (the newest of its
     positions handled), and is read in ONE request from the earlier of the two, less READ_OVERLAP_SECONDS, to now,
     never further back than MAX_LOOKBACK_DAYS. Anchoring at its newest position means a vehicle that was silent for
@@ -80,7 +76,7 @@ URL_WITH_QUERY = re.compile(r"://\S*\?")
 
 
 class DropQueryStrings(logging.Filter):
-    """Logs request URLs without their query strings, and drops a record it can't make safe (as Wells Fargo).
+    """Logs request URLs without their query strings, and drops a record it can't make safe.
 
     Every request this connector makes has the API key in its query string, and httpx logs each request's URL at
     INFO, the template's default level. A record whose message still holds a URL with a query, or that can't be
@@ -132,7 +128,7 @@ SECONDS_PER_DAY = 24 * 3600
 READ_OVERLAP_SECONDS = 30 * 60
 # No vehicle is read further back than this: the longest a backlog is caught up after an outage.
 MAX_LOOKBACK_DAYS = 7
-# A position dated further ahead than this (a tracker clock error) is skipped and counted (as Wells Fargo).
+# A position dated further ahead than this (a tracker clock error) is skipped and counted.
 FUTURE_TOLERANCE_SECONDS = 5 * 60
 
 # Mireo limits bursts (Level 1, 2026-12-16: HTTP 429 on the 17th request within about 2 s, no Retry-After), and the
@@ -147,22 +143,23 @@ RATE_LIMIT_WAIT_SECONDS = 60
 OBSERVATIONS_BATCH_SIZE = 200
 
 # Retries within a run, for failures that may pass: Mireo unreachable or slow, or a server error. Never for a refused
-# key, an unknown vehicle or rate limiting, which pauses the connection instead (plan.md section 0, error table).
+# key, an unknown vehicle or rate limiting, which pauses the connection instead.
 VEHICLE_LIST_ATTEMPTS = 3
 POSITIONS_ATTEMPTS = 2
 RETRY_WAIT = dict(wait_initial=1.0, wait_max=10.0)
 RETRY_BUDGET_SECONDS = VEHICLE_LIST_ATTEMPTS * (client.DEFAULT_TIMEOUT.read + client.DEFAULT_TIMEOUT.connect) + 30
 
-# After rate limiting, no run calls Mireo for this long (as Wells Fargo). A refused key doesn't pause: the next run
-# tries again, so a fixed key works at once (the Bidtrack review).
+# After rate limiting, no run calls Mireo for this long. A refused key doesn't pause: the next run tries again, so a
+# fixed key works at once.
 PAUSE_SECONDS = 15 * 60
 # A saved pause ending further ahead than this is damaged, and ignored, so it can't pause the connection for good.
 PAUSE_CLOCK_TOLERANCE_SECONDS = 60
 
 # The activity log (the portal's Logs tab) gets at most three warnings a run, whatever the number of vehicles or
-# positions (plan.md section 0, "Logging budget"): the vehicles that failed this run, those that can't be pulled, and
-# positions that couldn't be read. A vehicle failing on an error that may pass is listed in its run's warning for this
-# many runs in a row; after that it is reported as one that can't be pulled, at most once every REPORT_EVERY_SECONDS.
+# positions, so a problem that lasts doesn't flood the tab: the vehicles that failed this run, those that can't be
+# pulled, and positions skipped (Mireo's that couldn't be read, and those Gundi refused). A vehicle failing on an
+# error that may pass is listed in its run's warning for this many runs in a row; after that it is reported as one
+# that can't be pulled, at most once every REPORT_EVERY_SECONDS.
 FAILED_RUNS_BEFORE_DAILY_REPORT = 3
 REPORT_EVERY_SECONDS = 24 * 3600
 # Unreadable positions are reported once every REPORT_EVERY_SECONDS, or sooner when a run finds this many times as
@@ -175,7 +172,7 @@ CANCELLED_REPORT_TIMEOUT_SECONDS = 10
 # No batch is sent to Gundi later than this before the runner's limit (MAX_ACTION_EXECUTION_TIME): room for the Gundi
 # retry loop (its timeout plus its longest wait; see app/services/gundi.py), the end-of-run report and the saves. The
 # runner's clock starts before the handler does (the activity logger first publishes the run's start, which may take
-# up to its 20 s timeout), so that much more is kept in hand. As iTrack.
+# up to its 20 s timeout), so that much more is kept in hand.
 ACTION_START_ALLOWANCE_SECONDS = 20
 STOP_SENDING_BEFORE_LIMIT_SECONDS = (int(GUNDI_API_RETRY["timeout"] + GUNDI_API_RETRY["wait_max"])
                                      + REPORT_TIMEOUT_SECONDS + ACTION_START_ALLOWANCE_SECONDS + 30)
@@ -191,8 +188,9 @@ RUN_LOCK_RELEASE_SECONDS = 45
 
 # Gundi statuses that reject the observations sent rather than the integration. A rejected request is split in
 # halves and sent again, so only the observations Gundi refuses are rejected. One refused on its own is skipped and
-# counted when Gundi accepted others this run; when Gundi refuses everything, nothing is skipped, no progress is
-# saved, and the run ends with Gundi's error (plan.md section 0, "Positions Gundi refuses"). A batch holds one
+# counted when Gundi accepted others of the same batch, or, alone in its batch, when it is refused again after the
+# vehicle was put back and Gundi accepted other positions in between; when Gundi refuses everything, nothing is
+# skipped, no progress is saved, and the run ends with Gundi's error. A batch holds one
 # position per time (duplicates are dropped first), so a split never separates positions with the same time.
 GUNDI_REJECTED_DATA_STATUSES = frozenset({400, 413, 422})
 GUNDI_SPLIT_REQUESTS_PER_RUN = 50
@@ -207,7 +205,7 @@ FROM_MIREO, UNKNOWN_TO_MIREO, MIREO_UNREACHABLE, REJECTED_BY_GUNDI = "mireo", "u
 
 # Pub/Sub redelivers a run that fails with a retryable error (retry_policies.py), and a bad response WITHOUT a status
 # is retryable. An answer that will be the same next time (a refused key, an unreadable response) is given this
-# status explicitly, so it isn't redelivered; the next scheduled run tries again anyway (plan.md section 0).
+# status explicitly, so it isn't redelivered; the next scheduled run tries again anyway.
 FINAL_STATUS = 400
 
 
@@ -260,7 +258,7 @@ def _base_url(endpoint: Optional[str]) -> str:
     check = "check the Connection URL in the connection's Authentication settings."
     if "@" in base_url:
         # A user name or password (user:pass@host). Checked on the whole text, first: urlparse misses them when the
-        # password holds "#", "/" or "?", and an API root has no other use for "@" (as iTrack and Wells Fargo).
+        # password holds "#", "/" or "?", and an API root has no other use for "@".
         raise IntegrationConfigurationError(
             f"The Mireo API URL must not contain a user name or password: {check}")
     parsed = urlparse(base_url)
@@ -307,7 +305,7 @@ def _get_credentials(integration: Integration, auth_config: Optional[Authenticat
 
 def _as_integration_error(error: MireoError) -> IntegrationError:
     """The template's error type for a client error, so the portal shows the right category and Pub/Sub redelivers
-    only what may pass (plan.md section 0, error table)."""
+    only what may pass."""
     if isinstance(error, MireoConnectionError):
         if error.invalid_url:
             return IntegrationConfigurationError(
@@ -340,7 +338,7 @@ def _is_retryable(error: Exception) -> bool:
 
 def _is_systemic(error: MireoError) -> bool:
     """Whether a failure affects every vehicle, so the run stops rather than skipping one vehicle. A 401 on one
-    vehicle's positions means the key was revoked mid-run (plan.md section 0, error table). A connection error on one
+    vehicle's positions means the key was revoked mid-run. A connection error on one
     vehicle fails only that vehicle: should Mireo be down, every vehicle fails and the run ends retryable."""
     if isinstance(error, (MireoRateLimited, MireoAuthError)):
         return True
@@ -399,7 +397,7 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
     return {"valid_credentials": True, "vehicles": len(vehicles)}
 
 
-# Saved state, read defensively: older or damaged state may hold anything (plan.md section 0)
+# Saved state, read defensively: older or damaged state may hold anything
 
 def _is_time(value) -> bool:
     """Whether a saved value is an epoch time (a number, not a bool)."""
@@ -522,8 +520,8 @@ def _drop_reason(position: Position, start: int, end: int, sent: Set[int], now_s
 
 
 def _observation(vehicle: Vehicle, position: Position, subject_type: str) -> dict:
-    """A position as a Gundi observation, laid out as v1 sent it (plan.md section 1), with the subject type v1 got
-    from its device-group settings (section 0)."""
+    """A position as a Gundi observation, laid out as v1 sent it, with the subject type v1 got
+    from its device-group settings."""
     return {
         "source": vehicle.id,
         "source_name": vehicle.display_name,
@@ -1184,7 +1182,7 @@ async def _pull_with(api: _Api, integration_id: str, config: PullObservationsCon
 
 
 @action_title("Pull Observations")
-@crontab_schedule("*/10 * * * *")  # approved 2026-12-16 (plan.md section 0); v1's script said */20
+@crontab_schedule("*/10 * * * *")  # agreed 2026-12-16; v1's deployment script said */20
 @activity_logger()
 async def action_pull_observations(integration: Integration, action_config: PullObservationsConfig):
     """Pull the positions of every vehicle on the Mireo account into Gundi."""
