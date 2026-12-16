@@ -13,6 +13,7 @@ import httpx
 import pytest
 import respx
 from gundi_client_v2.errors import GundiAPIError
+from pydantic import SecretStr
 
 from app.actions import handlers
 from app.actions.configurations import PullObservationsConfig
@@ -43,6 +44,12 @@ def api(mocker):
     fake = FakeMireo()
     mocker.patch.object(handlers, "_clock", side_effect=lambda: fake.clock)
     mocker.patch.object(handlers, "_now", side_effect=lambda: fake.now)
+
+    async def sleep(seconds):  # the run's waits pass on the fake clock, at once
+        fake.sleeps.append(seconds)
+        fake.clock += seconds
+    fake.sleeps = []
+    mocker.patch.object(handlers, "_sleep", side_effect=sleep)
     with respx.mock(base_url=HOST, assert_all_called=False) as mock:
         mock.route().mock(side_effect=fake.handle)
         yield fake
@@ -708,3 +715,72 @@ def test_httpx_and_httpcores_own_loggers_drop_a_query_string(name, caplog):
     logging.getLogger(name).debug("send_request_headers.started request=<Request [b'GET', %s]>",
                                   f"{BASE_URL}Vehicles/All?api_token=SECRET")
     assert "SECRET" not in caplog.text
+
+
+# Mireo's rate limit (Level 1: a burst of 17 requests got 429; the probe's 16 requests 1 s apart didn't)
+
+@pytest.mark.asyncio
+async def test_requests_to_mireo_are_at_least_a_second_apart_retries_included(api, state, sent, integration):
+    for vehicle_id in (101, 102, 103):
+        api.add_vehicle(vehicle_id)
+    api.fail(102, 503)  # two tries
+    await read_up_to(state, integration, 101, 102, 103)
+    await pull(integration)
+    assert len(api.requests) == 5  # the list, 101, 102 twice, 103
+    assert api.sleeps == [handlers.REQUEST_SPACING_SECONDS] * 4  # the fake clock stands still between requests
+    assert handlers.VEHICLE_CONCURRENCY == 1
+
+
+@pytest.mark.asyncio
+async def test_one_rate_limit_mid_run_waits_and_tries_again_without_a_pause(api, state, sent, integration):
+    for vehicle_id in (101, 102, 103):
+        api.add_vehicle(vehicle_id)
+        api.add_position(vehicle_id, NOW_S - 5 * MINUTE)
+    api.fail(102, 429, None)
+    await read_up_to(state, integration, 101, 102, 103)
+
+    result = await pull(integration)
+
+    assert handlers.RATE_LIMIT_WAIT_SECONDS in api.sleeps
+    assert sorted({o["source"] for o in observations(sent)}) == ["101", "102", "103"]
+    assert result["vehicles_skipped"] == 0 and state.get(integration, handlers.PAUSE_SOURCE_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_a_second_rate_limit_pauses_the_connection_and_keeps_what_was_sent(api, state, sent, integration):
+    for vehicle_id in (101, 102):
+        api.add_vehicle(vehicle_id)
+        api.add_position(vehicle_id, NOW_S - 5 * MINUTE)
+    api.fail(102, 429)
+    await read_up_to(state, integration, 101, 102)
+    with pytest.raises(IntegrationRateLimitError):
+        await pull(integration)
+    assert sent_times(sent, "101") == [iso(NOW_S - 5 * MINUTE)]
+    assert state.vehicle(integration, 101)["read_to"] == NOW_S
+    assert state.get(integration, handlers.PAUSE_SOURCE_ID)["until"] == NOW_S + handlers.PAUSE_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_too_close_to_the_deadline_doesnt_wait(api):
+    api.add_vehicle(101)
+    api.fail("Vehicles/All", 429, None)
+    mireo = handlers._Api(handlers.Credentials(BASE_URL, SecretStr(TOKEN)),
+                          deadline=api.clock + handlers.RATE_LIMIT_WAIT_SECONDS - 1)
+    with pytest.raises(handlers.MireoRateLimited):
+        await mireo.list_vehicles()
+    assert handlers.RATE_LIMIT_WAIT_SECONDS not in api.sleeps
+
+
+@pytest.mark.asyncio
+async def test_a_second_rate_limit_on_another_vehicle_pauses_rather_than_waiting_again(api, state, sent, integration):
+    for vehicle_id in (101, 102, 103):
+        api.add_vehicle(vehicle_id)
+        api.add_position(vehicle_id, NOW_S - 5 * MINUTE)
+    api.fail(101, 429, None)
+    api.fail(103, 429, None)  # would pass after a wait: the run doesn't wait twice
+    await read_up_to(state, integration, 101, 102, 103)
+    with pytest.raises(IntegrationRateLimitError):
+        await pull(integration)
+    assert api.sleeps.count(handlers.RATE_LIMIT_WAIT_SECONDS) == 1
+    assert sorted({o["source"] for o in observations(sent)}) == ["101", "102"]
+    assert state.get(integration, handlers.PAUSE_SOURCE_ID) is not None

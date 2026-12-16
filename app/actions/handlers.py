@@ -133,7 +133,15 @@ MAX_LOOKBACK_DAYS = 7
 # A position dated further ahead than this (a tracker clock error) is skipped and counted (as Wells Fargo).
 FUTURE_TOLERANCE_SECONDS = 5 * 60
 
-VEHICLE_CONCURRENCY = 4  # no rate limit seen (plan.md section 0, "Probe results")
+# Mireo limits bursts (Level 1, 2026-12-16: HTTP 429 on the 17th request within about 2 s, no Retry-After), and the
+# key is shared with the live v1 job, so a 429 blocks both. One vehicle at a time, as v1, and requests at least
+# REQUEST_SPACING_SECONDS apart: the probe's 16 requests 1 s apart were all answered, and Level 1's second run made up
+# to 50 requests a minute (13 in 10 s) at this spacing without a 429, so the limit is on bursts, not per minute.
+VEHICLE_CONCURRENCY = 1
+REQUEST_SPACING_SECONDS = 1.0
+# The run's first 429 waits this long and tries once more, should the run have the time; any later 429 in the run
+# pauses the connection. v1 and v2 share the key while both run, so one collision shouldn't cost 15 minutes.
+RATE_LIMIT_WAIT_SECONDS = 60
 OBSERVATIONS_BATCH_SIZE = 200
 
 # Retries within a run, for failures that may pass: Mireo unreachable or slow, or a server error. Never for a refused
@@ -203,6 +211,10 @@ FINAL_STATUS = 400
 
 def _clock() -> float:
     return time.monotonic()
+
+
+async def _sleep(seconds: float):
+    await asyncio.sleep(seconds)
 
 
 def _now() -> float:
@@ -429,18 +441,44 @@ class _GundiRefused(Exception):
 class _Api:
     """Mireo calls for one run, on one HTTP client. The key is unwrapped only in the call to the client."""
 
-    def __init__(self, credentials: Credentials, http: Optional[httpx.AsyncClient] = None):
+    def __init__(self, credentials: Credentials, http: Optional[httpx.AsyncClient] = None, *,
+                 deadline: Optional[float] = None):
         self.credentials = credentials
         self.http = http
+        self.deadline = deadline  # no rate-limit wait would end after it
+        self._turn = asyncio.Lock()
+        self._next_at = 0.0
+        self._waited_for_rate_limit = False  # once per run, not per request
 
     async def list_vehicles(self):
-        return await _with_retries(VEHICLE_LIST_ATTEMPTS, client.list_vehicles, self.credentials.base_url,
-                                   self.credentials.api_token.get_secret_value(), http=self.http)
+        return await self._call(VEHICLE_LIST_ATTEMPTS, client.list_vehicles, self.credentials.base_url,
+                                self.credentials.api_token.get_secret_value(), http=self.http)
 
     async def read_positions(self, vehicle_id: str, utc_from: int, utc_to: int):
-        return await _with_retries(POSITIONS_ATTEMPTS, client.read_positions, self.credentials.base_url,
-                                   self.credentials.api_token.get_secret_value(), vehicle_id, utc_from, utc_to,
-                                   http=self.http)
+        return await self._call(POSITIONS_ATTEMPTS, client.read_positions, self.credentials.base_url,
+                                self.credentials.api_token.get_secret_value(), vehicle_id, utc_from, utc_to,
+                                http=self.http)
+
+    async def _call(self, attempts: int, func, *args, **kwargs):
+        try:
+            return await _with_retries(attempts, self._spaced, func, *args, **kwargs)
+        except MireoRateLimited:
+            if (self._waited_for_rate_limit or self.deadline is None
+                    or _clock() + RATE_LIMIT_WAIT_SECONDS >= self.deadline):
+                raise
+        self._waited_for_rate_limit = True
+        logger.warning("Mireo rate-limited a request; waiting %s s and trying once more.", RATE_LIMIT_WAIT_SECONDS)
+        await _sleep(RATE_LIMIT_WAIT_SECONDS)
+        return await _with_retries(attempts, self._spaced, func, *args, **kwargs)
+
+    async def _spaced(self, func, *args, **kwargs):
+        """Every Mireo request, retries included, starts at least REQUEST_SPACING_SECONDS after the one before."""
+        async with self._turn:
+            delay = self._next_at - _clock()
+            if delay > 0:
+                await _sleep(delay)
+            self._next_at = _clock() + REQUEST_SPACING_SECONDS
+        return await func(*args, **kwargs)
 
 
 def _drop_reason(position: Position, start: int, end: int, sent: Set[int], now_s: int) -> Optional[str]:
@@ -1015,7 +1053,8 @@ async def _pull_observations(integration_id: str, credentials: Credentials, conf
                              deadline: float, send_by: float, hard_stop: float) -> dict:
     # A stale pooled connection fails as MireoConnectionError, which is retried on a fresh one.
     async with httpx.AsyncClient(timeout=client.DEFAULT_TIMEOUT) as http:
-        return await _pull_with(_Api(credentials, http), integration_id, config, deadline, send_by, hard_stop)
+        api = _Api(credentials, http, deadline=deadline)
+        return await _pull_with(api, integration_id, config, deadline, send_by, hard_stop)
 
 
 async def _pull_with(api: _Api, integration_id: str, config: PullObservationsConfig, deadline: float,
