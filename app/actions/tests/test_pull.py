@@ -1035,3 +1035,36 @@ def test_only_errors_that_can_hold_the_request_are_rebuilt():
     assert type(timeout) is httpx.ReadTimeout and is_retryable_failure(timeout)
     with pytest.raises(RuntimeError):
         _ = timeout.request  # no request left for the runner to attach
+
+
+@pytest.mark.asyncio
+async def test_a_different_lone_position_refused_on_the_retry_is_not_taken_for_the_first_ones_second_refusal(
+        api, state, sent, integration):
+    """The vehicle uploads 200 positions between its lone refusal and its retry: the retry sends a full batch (the first
+    refused position included, now accepted) and then a different lone position. Gundi refusing that one is its first
+    refusal, so it is kept for the next run, not skipped."""
+    api.add_vehicle(101)
+    api.add_vehicle(102)
+    first = NOW_S - 570
+    api.add_position(101, first)
+    api.add_position(102, NOW_S - 4 * MINUTE)
+    await read_up_to(state, integration, 101, 102)
+    newest = NOW_S - 500 + 2 * 199
+    calls = []
+
+    async def gundi(observations, integration_id):
+        calls.append(observations)
+        times = [o["recorded_at"] for o in observations]
+        if len(calls) == 1 and times == [iso(first)]:
+            for i in range(200):  # a late upload lands before the retry
+                api.add_position(101, NOW_S - 500 + 2 * i)
+            raise gundi_error(422)
+        if times == [iso(newest)]:
+            raise gundi_error(422)  # a refusal that may pass
+        return {}
+    sent.side_effect = gundi
+
+    result = await pull(integration)
+
+    assert result["observations_rejected"] == 0
+    assert state.vehicle(integration, 101)["last_position"] < newest  # not skipped: sent again next run

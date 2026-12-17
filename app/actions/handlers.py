@@ -450,12 +450,13 @@ class _GundiRefused(Exception):
     """Gundi refused every position of a vehicle's batch: the vehicle fails for the run, and nothing of the batch is
     marked sent, so it is read and sent again next run."""
 
-    def __init__(self, error: Exception, *, lone: bool = False):
+    def __init__(self, error: Exception, *, lone_position: Optional[int] = None):
         self.error = error
         self.status_code = source_status_code(error)
         # A batch of one refused on its own: it can't yet be told from Gundi refusing everything, so the vehicle is
-        # tried again after the others (run).
-        self.lone = lone
+        # tried again after the others (run). The position's time, so only that position's second refusal counts.
+        self.lone_position = lone_position
+        self.lone = lone_position is not None
         # The status only: Gundi's answer may quote the observations, and this text reaches the Logs tab.
         super().__init__(f"Gundi refused the vehicle's positions (HTTP {self.status_code})")
 
@@ -588,6 +589,7 @@ class _ObservationsPuller:
         self.retry_after_others: set = set()  # ids of vehicles to pull again at the end of the queue
         self.retried: set = set()  # ids already put back once this run
         self.sent_at_refusal: Dict[str, int] = {}  # id -> self.sent when its lone position was first refused
+        self.lone_refused: Dict[str, int] = {}  # id -> the time of that position
         self.causes: Dict[str, Tuple[str, Optional[int]]] = {}
         self.timed_out: set = set()  # cut off by the run's time, pulled first next run
 
@@ -688,7 +690,8 @@ class _ObservationsPuller:
             try:
                 await self._post(batch, accepted, refused)
                 if refused and not self._refusal_is_the_datas(vehicle, accepted, batch):
-                    raise _GundiRefused(refused[-1][1], lone=len(batch) == 1)
+                    raise _GundiRefused(refused[-1][1],
+                                        lone_position=batch[0][0].utc if len(batch) == 1 else None)
             except _SendTimeUp:
                 return False
             finally:
@@ -713,12 +716,13 @@ class _ObservationsPuller:
 
     def _refusal_is_the_datas(self, vehicle: Vehicle, accepted: List[Position], batch: list) -> bool:
         """Whether Gundi's refusal of a batch's positions is about their data, so they are skipped: it accepted others
-        of the same batch, or, for a batch of one, it refused the position again after the vehicle was put back, and
-        accepted other positions in between. Positions it accepted earlier in the run aren't enough: Gundi may have
+        of the same batch, or, for a batch of one, it refused the same position again after the vehicle was put back,
+        and accepted other positions in between. Positions it accepted earlier in the run aren't enough: Gundi may have
         started refusing everything since."""
         if accepted:
             return True
         return (len(batch) == 1 and vehicle.id in self.retried
+                and batch[0][0].utc == self.lone_refused.get(vehicle.id)
                 and self.sent > self.sent_at_refusal.get(vehicle.id, self.sent))
 
     # Reading
@@ -782,6 +786,7 @@ class _ObservationsPuller:
                 # Tried again once the others are sent: should Gundi accept theirs in between, this refusal is about
                 # the position's data and it's skipped, rather than holding the vehicle back run after run.
                 self.sent_at_refusal[vehicle.id] = self.sent
+                self.lone_refused[vehicle.id] = e.lone_position
                 self.retry_after_others.add(vehicle.id)
                 return
             await self._failed(vehicle, state, str(e), e.status_code, REJECTED_BY_GUNDI)
